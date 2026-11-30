@@ -10,17 +10,11 @@ The purpose of this CoC is to ensure a **safe, respectful, inclusive, and legall
 
 **All participants are required to adhere to all applicable national, state, and local laws.** This CoC is not a substitute for legal compliance, but rather reinforces our commitment to it.
 
-### 2.1. Prohibition of Illegal Activities
-
 Any activity that is illegal under applicable law is strictly prohibited, including but not limited to:
 
 * **Doxxing and Harassment:** As explicitly stated in the project charter, any form of doxxing (the unauthorized, malicious publication of private, identifying information about an individual or organization) or harassment is **not tolerated**. This includes cyberbullying, stalking, threats of violence, or any action intended to intimidate or cause distress.
 * **Hate Speech and Discrimination:** We will not tolerate any speech or conduct that constitutes discrimination or harassment based on race, ethnicity, national origin, religion, political affiliation, sex, gender identity or expression, sexual orientation, disability, or any other legally protected characteristic.
 * **Intellectual Property Violations:** Plagiarism, copyright infringement, and unauthorized use of others' intellectual property (IP) are strictly prohibited. **All contributions must be original work or clearly attributed and properly licensed.**
-
-### 2.2. Respect for Original Copyright
-
-We fully respect all copyright notices from the original developers. All code and documentation contributed to **Dtact** must maintain proper attribution and adhere to the licensing terms defined for the project.
 
 ## 3. Expected Behavior
 
@@ -54,7 +48,7 @@ The project welcomes discussions on AI system assisted coding and development as
 
 If you experience or witness a violation of this Code of Conduct or are concerned about a potential security issue, please report it immediately:
 
-* **For CoC Violations:** Contact the maintainers privately via email at **Xinyu.Yang@apich.org** or through a private message to a project maintainer.
+* **For CoC Violations:** Contact the maintainers privately via email at **admin@apich.org** or through a private message to a project maintainer.
 * **For Security Issues:** Contact **security@apich.org** or file a private issue report if available on the platform.
 
 All reports will be handled with discretion and treated with seriousness. The identity of the reporter will remain confidential unless required by law.
