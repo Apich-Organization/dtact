@@ -13,6 +13,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12962/badge)](https://www.bestpractices.dev/projects/12962)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Apich-Organization/dtact/badge)](https://securityscorecards.dev/viewer/?uri=github.com/Apich-Organization/dtact)
 [![CodeScene Average Code Health](https://codescene.io/projects/88793/status-badges/average-code-health)](https://codescene.io/projects/88793)
+[![CodeFactor](https://www.codefactor.io/repository/github/apich-organization/dtact/badge)](https://www.codefactor.io/repository/github/apich-organization/dtact)
 
 Dtact is a non-preemptive, stackful coroutine runtime designed for hardware-level control and heterogeneous orchestration. It provides a unique architecture based on a lock-free context arena, peer-to-peer (P2P) mesh scheduling, and architecture-specific assembly context switchers.
 
