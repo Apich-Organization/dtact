@@ -36,6 +36,6 @@ keywords:
   - Concurrency
   - Async
 license: Apache-2.0
-commit: 9d19e2d996a4c5c5db7fa95973868b60a7c09b77
+commit: b3df1198812cdf418a3f404154d4c198d2448ec5
 version: v0.4.0
 date-released: '2026-12-13'
