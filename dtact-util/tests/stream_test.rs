@@ -9,15 +9,9 @@ mod native_tests {
 
     fn block_on<F: Future>(fut: F) -> F::Output {
         use std::pin::pin;
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWaker;
-        impl Wake for NoopWaker {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = Arc::new(NoopWaker).into();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut fut = pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
@@ -81,16 +75,7 @@ mod native_tests {
             // simple round-robin using two boxed futures.
             let mut writer = Box::pin(writer);
             let mut reader = Box::pin(reader);
-            let waker = {
-                use std::sync::Arc;
-                use std::task::Wake;
-                struct NoopWaker;
-                impl Wake for NoopWaker {
-                    fn wake(self: Arc<Self>) {}
-                }
-                Arc::new(NoopWaker).into()
-            };
-            let mut cx = std::task::Context::from_waker(&waker);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let mut writer_done = false;
             let received = loop {
                 if !writer_done && writer.as_mut().poll(&mut cx).is_ready() {

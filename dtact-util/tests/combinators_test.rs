@@ -217,3 +217,155 @@ mod tokio_tests {
         });
     }
 }
+
+#[cfg(any(feature = "native", feature = "tokio"))]
+mod combinator_parity_tests {
+    use dtact_util::io::{
+        AsyncRead, AsyncWrite, BufReader, chain, copy, copy_bidirectional, empty, repeat, sink,
+        take,
+    };
+    use std::io;
+    use std::pin::pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    struct MemReader {
+        data: Vec<u8>,
+        pos: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MemReader {
+        fn new(data: &[u8]) -> Self {
+            Self {
+                data: data.to_vec(),
+                pos: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl AsyncRead for MemReader {
+        async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            use std::sync::atomic::Ordering;
+            let pos = self.pos.load(Ordering::Acquire);
+            if pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - pos);
+            buf[..n].copy_from_slice(&self.data[pos..pos + n]);
+            self.pos.store(pos + n, Ordering::Release);
+            Ok(n)
+        }
+    }
+
+    struct DuplexMem {
+        in_data: Vec<u8>,
+        in_pos: std::sync::atomic::AtomicUsize,
+        out: Mutex<Vec<u8>>,
+    }
+
+    impl DuplexMem {
+        fn new(in_data: &[u8]) -> Self {
+            Self {
+                in_data: in_data.to_vec(),
+                in_pos: std::sync::atomic::AtomicUsize::new(0),
+                out: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AsyncRead for DuplexMem {
+        async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            use std::sync::atomic::Ordering;
+            let pos = self.in_pos.load(Ordering::Acquire);
+            if pos >= self.in_data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.in_data.len() - pos);
+            buf[..n].copy_from_slice(&self.in_data[pos..pos + n]);
+            self.in_pos.store(pos + n, Ordering::Release);
+            Ok(n)
+        }
+    }
+
+    impl AsyncWrite for DuplexMem {
+        async fn write(&self, buf: &[u8]) -> io::Result<usize> {
+            self.out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn empty_repeat_sink_take_chain() {
+        block_on(async {
+            let mut buf = [0u8; 8];
+            assert_eq!(empty().read(&mut buf).await.unwrap(), 0);
+
+            let rep = take(repeat(b'x'), 5);
+            assert_eq!(rep.limit(), 5);
+            let mut out = Vec::new();
+            assert_eq!(rep.read_to_end(&mut out).await.unwrap(), 5);
+            assert_eq!(&out, b"xxxxx");
+
+            let chained = chain(MemReader::new(b"hello "), MemReader::new(b"world"));
+            let mut s = String::new();
+            assert_eq!(chained.read_to_string(&mut s).await.unwrap(), 11);
+            assert_eq!(s, "hello world");
+
+            let n = copy(&take(repeat(b'a'), 12), &sink()).await.unwrap();
+            assert_eq!(n, 12);
+        });
+    }
+
+    #[test]
+    fn read_exact_write_all_and_bufreader_lines() {
+        block_on(async {
+            let r = MemReader::new(b"abcdef");
+            let mut exact = [0u8; 4];
+            r.read_exact(&mut exact).await.unwrap();
+            assert_eq!(&exact, b"abcd");
+            let mut too_much = [0u8; 4];
+            assert_eq!(
+                r.read_exact(&mut too_much).await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+
+            let dup = DuplexMem::new(b"ping");
+            dup.write_all(b"hello!").await.unwrap();
+            assert_eq!(&*dup.out.lock().unwrap(), b"hello!");
+
+            let mut br = BufReader::with_capacity(4, MemReader::new(b"one\ntwo\r\nthree"));
+            let mut until_buf = Vec::new();
+            assert_eq!(br.read_until(b'\n', &mut until_buf).await.unwrap(), 4);
+            assert_eq!(&until_buf, b"one\n");
+
+            let mut lines = br.lines();
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("two"));
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("three"));
+            assert_eq!(lines.next_line().await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn copy_bidirectional_transfers_both_ways() {
+        block_on(async {
+            let a = DuplexMem::new(b"from-a");
+            let b = DuplexMem::new(b"from-b-longer");
+            let (ab, ba) = copy_bidirectional(&a, &b).await.unwrap();
+            assert_eq!(ab, 6);
+            assert_eq!(ba, 13);
+            assert_eq!(&*b.out.lock().unwrap(), b"from-a");
+            assert_eq!(&*a.out.lock().unwrap(), b"from-b-longer");
+        });
+    }
+}

@@ -74,6 +74,8 @@ struct Shared<T> {
     /// unconditionally rather than behind an `Option` for the same
     /// "reuse the same shared type" reasoning as `recv_wait`.
     send_wait: WaitQueue,
+    /// Woken when the receiver is dropped or closed.
+    closed_wait: WaitQueue,
 }
 
 impl<T> Shared<T> {
@@ -99,6 +101,7 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         receiver_dropped: AtomicBool::new(false),
         recv_wait: WaitQueue::new(),
         send_wait: WaitQueue::new(),
+        closed_wait: WaitQueue::new(),
     });
     (
         Sender {
@@ -122,6 +125,7 @@ pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
         receiver_dropped: AtomicBool::new(false),
         recv_wait: WaitQueue::new(),
         send_wait: WaitQueue::new(),
+        closed_wait: WaitQueue::new(),
     });
     (
         UnboundedSender {
@@ -140,7 +144,6 @@ pub fn unbounded_channel<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
 
 /// The sending half of a bounded [`channel`]. Cheaply [`Clone`]-able —
 /// every clone counts toward the channel staying open.
-#[repr(align(64))]
 pub struct Sender<T> {
     shared: Arc<Shared<T>>,
 }
@@ -227,6 +230,44 @@ impl<T> Sender<T> {
         }
     }
 
+    /// Attempt to send `value` without waiting.
+    ///
+    /// # Errors
+    /// Returns [`TrySendError::Full`] if the channel is at capacity, or
+    /// [`TrySendError::Closed`] if the receiver was dropped or closed.
+    #[inline(always)]
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        if self.shared.is_closed_for_send() {
+            return Err(TrySendError::Closed(value));
+        }
+        match self.shared.queue.try_push(value) {
+            Ok(()) => {
+                if self.shared.recv_wait.has_waiters() {
+                    self.shared.recv_wait.wake_one();
+                }
+                Ok(())
+            }
+            Err(v) => Err(TrySendError::Full(v)),
+        }
+    }
+
+    /// Returns the total capacity of the bounded channel.
+    #[must_use]
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        match &self.shared.queue {
+            Queue::Bounded(q) => q.capacity(),
+            Queue::Unbounded(_) => usize::MAX,
+        }
+    }
+
+    /// Returns `true` if `self` and `other` send to the same channel.
+    #[must_use]
+    #[inline(always)]
+    pub fn same_channel(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// `true` once the receiver has been dropped — a subsequent
     /// [`send`](Self::send) is guaranteed to fail.
     #[must_use]
@@ -234,10 +275,27 @@ impl<T> Sender<T> {
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed_for_send()
     }
+
+    /// Completes when the [`Receiver`] has been dropped or closed.
+    #[allow(clippy::future_not_send)]
+    #[inline]
+    pub async fn closed(&self) {
+        std::future::poll_fn(|cx| {
+            if self.shared.is_closed_for_send() {
+                return Poll::Ready(());
+            }
+            let token = self.shared.closed_wait.register(cx.waker());
+            if self.shared.is_closed_for_send() {
+                self.shared.closed_wait.cancel(token);
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
 }
 
 /// The receiving half of a bounded [`channel`].
-#[repr(align(64))]
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
     /// Local FIFO-order refill buffer for the unbounded variant's
@@ -266,10 +324,37 @@ impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.shared.receiver_dropped.store(true, Ordering::Release);
         self.shared.send_wait.wake_all();
+        self.shared.closed_wait.wake_all();
     }
 }
 
 impl<T> Receiver<T> {
+    /// Attempt to receive the next message without waiting.
+    ///
+    /// # Errors
+    /// Returns [`TryRecvError::Empty`] if no message is buffered, or
+    /// [`TryRecvError::Disconnected`] if all senders have dropped and the
+    /// channel is empty.
+    #[inline]
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        if let Some(v) = self.try_pop() {
+            return Ok(v);
+        }
+        if self.shared.is_closed_for_recv() {
+            return self.try_pop().ok_or(TryRecvError::Disconnected);
+        }
+        Err(TryRecvError::Empty)
+    }
+
+    /// Close the receiving half, preventing senders from sending any further
+    /// messages while still allowing buffered messages to be drained.
+    #[inline(always)]
+    pub fn close(&mut self) {
+        self.shared.receiver_dropped.store(true, Ordering::Release);
+        self.shared.send_wait.wake_all();
+        self.shared.closed_wait.wake_all();
+    }
+
     /// Receive the next message, waiting if the channel is currently
     /// empty. Returns `None` once every [`Sender`] has been dropped and
     /// the buffer is drained.
@@ -332,7 +417,6 @@ impl<T> Receiver<T> {
 }
 
 /// The sending half of an [`unbounded_channel`]. Cheaply [`Clone`]-able.
-#[repr(align(64))]
 pub struct UnboundedSender<T> {
     inner: Sender<T>,
 }
@@ -375,15 +459,44 @@ impl<T> UnboundedSender<T> {
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
+
+    /// Returns `true` if `self` and `other` send to the same channel.
+    #[must_use]
+    #[inline(always)]
+    pub fn same_channel(&self, other: &Self) -> bool {
+        self.inner.same_channel(&other.inner)
+    }
+
+    /// Completes when the [`UnboundedReceiver`] has been dropped or closed.
+    #[allow(clippy::future_not_send)]
+    #[inline]
+    pub async fn closed(&self) {
+        self.inner.closed().await;
+    }
 }
 
 /// The receiving half of an [`unbounded_channel`].
-#[repr(align(64))]
 pub struct UnboundedReceiver<T> {
     inner: Receiver<T>,
 }
 
 impl<T> UnboundedReceiver<T> {
+    /// Attempt to receive the next message without waiting.
+    ///
+    /// # Errors
+    /// Returns [`TryRecvError::Empty`] or [`TryRecvError::Disconnected`].
+    #[inline]
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        self.inner.try_recv()
+    }
+
+    /// Close the receiving half, preventing further sends while allowing
+    /// buffered messages to be drained.
+    #[inline(always)]
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+
     /// Receive the next message, waiting if the channel is currently
     /// empty. Returns `None` once every sender has been dropped and the
     /// buffer is drained.
@@ -398,7 +511,6 @@ impl<T> UnboundedReceiver<T> {
 /// dropped. Carries the value that couldn't be delivered back to the
 /// caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(align(64))]
 pub struct SendError<T>(pub T);
 
 impl<T> std::fmt::Display for SendError<T> {
@@ -408,3 +520,43 @@ impl<T> std::fmt::Display for SendError<T> {
 }
 
 impl<T: std::fmt::Debug> std::error::Error for SendError<T> {}
+
+/// Error returned by [`Sender::try_send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrySendError<T> {
+    /// The bounded channel is currently full.
+    Full(T),
+    /// The receiver has been dropped or closed.
+    Closed(T),
+}
+
+impl<T> std::fmt::Display for TrySendError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full(_) => f.write_str("channel full"),
+            Self::Closed(_) => f.write_str("channel closed: receiver dropped"),
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::error::Error for TrySendError<T> {}
+
+/// Error returned by [`Receiver::try_recv`] and [`UnboundedReceiver::try_recv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryRecvError {
+    /// No message is currently available.
+    Empty,
+    /// All senders have been dropped and the channel is empty.
+    Disconnected,
+}
+
+impl std::fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("channel empty"),
+            Self::Disconnected => f.write_str("channel closed: all senders dropped"),
+        }
+    }
+}
+
+impl std::error::Error for TryRecvError {}

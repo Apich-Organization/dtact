@@ -10,15 +10,9 @@ fn native_resolves_loopback() {
     // `lookup_host` itself spawns.
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         use std::pin::pin;
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWaker;
-        impl Wake for NoopWaker {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = Arc::new(NoopWaker).into();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut fut = pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {

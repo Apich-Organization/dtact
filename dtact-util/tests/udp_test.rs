@@ -14,9 +14,10 @@ mod native_tests {
     fn udp_send_recv_roundtrip() {
         init_runtime(2, 128, 1024, 4096, &[]);
 
+        type RecvSlot = Arc<Mutex<Option<(Vec<u8>, std::net::SocketAddr)>>>;
+
         let done = Arc::new(AtomicU32::new(0));
-        let received: Arc<Mutex<Option<(Vec<u8>, std::net::SocketAddr)>>> =
-            Arc::new(Mutex::new(None));
+        let received: RecvSlot = Arc::new(Mutex::new(None));
 
         let done_srv = done.clone();
         let received_srv = received.clone();

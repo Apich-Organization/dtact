@@ -15,15 +15,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "native")]
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     use std::pin::pin;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake};
+    use std::task::{Context, Poll, Waker};
 
-    struct NoopWaker;
-    impl Wake for NoopWaker {
-        fn wake(self: Arc<Self>) {}
-    }
-    let waker = Arc::new(NoopWaker).into();
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = pin!(fut);
     loop {
         match fut.as_mut().poll(&mut cx) {
@@ -234,5 +228,45 @@ mod tokio_tests {
         assert_eq!(interval.missed_tick_behavior(), MissedTickBehavior::Burst);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         assert_eq!(interval.missed_tick_behavior(), MissedTickBehavior::Delay);
+    }
+}
+
+#[cfg(feature = "native")]
+mod native_parity_tests {
+    use super::block_on;
+    use dtact_util::timer::{DtactSleep, interval_at, sleep_until, timeout_at};
+    use std::pin::pin;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sleep_until_and_reset_and_deadline() {
+        let target = Instant::now() + Duration::from_millis(25);
+        let mut s = pin!(sleep_until(target));
+        assert_eq!(s.deadline(), target);
+        assert!(!s.is_elapsed());
+        let new_target = Instant::now() + Duration::from_millis(10);
+        s.as_mut().reset(new_target);
+        assert_eq!(s.deadline(), new_target);
+        block_on(s);
+        assert!(DtactSleep::until(Instant::now()).is_elapsed());
+    }
+
+    #[test]
+    fn timeout_at_and_interval_at_and_reset() {
+        let never = std::future::pending::<()>();
+        let res = block_on(timeout_at(
+            Instant::now() + Duration::from_millis(20),
+            never,
+        ));
+        assert!(res.is_err());
+
+        let mut iv = interval_at(Instant::now(), Duration::from_millis(20));
+        assert_eq!(iv.period(), Duration::from_millis(20));
+        block_on(iv.tick());
+        iv.reset_immediately();
+        block_on(iv.tick());
+        iv.reset_after(Duration::from_millis(5));
+        block_on(iv.tick());
+        iv.reset();
     }
 }

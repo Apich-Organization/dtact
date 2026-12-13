@@ -692,9 +692,11 @@ impl ContextPool {
         #[allow(clippy::cast_possible_truncation)]
         let divisor = (8 * effective_workers) as u32;
         let batch_size = (capacity / divisor).clamp(1, MAX_LOCAL_BATCH);
-        let local_caches = (0..effective_workers)
-            .map(|_| UnsafeCell::new(LocalFreeCache::new()))
-            .collect::<Vec<_>>()
+        let local_caches =
+            Vec::from_fn(
+                effective_workers,
+                |_| UnsafeCell::new(LocalFreeCache::new()),
+            )
             .into_boxed_slice();
         (local_caches, batch_size)
     }

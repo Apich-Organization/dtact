@@ -34,10 +34,7 @@ impl TreiberStack {
     /// Build a stack holding indices `0..size`, all free.
     #[must_use]
     pub fn new(size: usize) -> Self {
-        let mut next = Vec::with_capacity(size);
-        for _ in 0..size {
-            next.push(AtomicU32::new(0));
-        }
+        let next = Vec::from_fn(size, |_| AtomicU32::new(0));
         if size > 0 {
             next[size - 1].store(u32::MAX, Ordering::Relaxed);
         }
@@ -50,10 +47,7 @@ impl TreiberStack {
     /// Build a stack holding indices `0..size`, all free.
     #[must_use]
     pub(crate) fn new_empty(size: usize) -> Self {
-        let mut next = Vec::with_capacity(size);
-        for _ in 0..size {
-            next.push(AtomicU32::new(0));
-        }
+        let next = Vec::from_fn(size, |_| AtomicU32::new(0));
         Self {
             head: AtomicU64::new(u64::from(u32::MAX)),
             next: next.into_boxed_slice(),
@@ -529,7 +523,6 @@ impl<T> MpmcStack<T> {
     }
 
     /// Zero-allocation drainage directly into the existing consumer buffer
-    #[allow(non_snake_case)]
     #[inline]
     pub fn drain_into_vec_deque(&self, target: &mut VecDeque<T>) {
         // Collect from Treiber stack via atomic swap
@@ -551,11 +544,12 @@ impl<T> MpmcStack<T> {
         let mut node = prev;
         while !node.is_null() {
             unsafe {
-                let BoxedNode = Box::from_raw(node);
-                target.push_back(BoxedNode.value);
-                node = BoxedNode.next;
+                let boxed_node = Box::from_raw(node);
+                target.push_back(boxed_node.value);
+                node = boxed_node.next;
             }
         }
+        self.len.store(0, Ordering::Relaxed);
     }
 }
 
@@ -938,6 +932,7 @@ unsafe impl<T: Send> Sync for OnceSlot<T> {}
 pub struct BoundedMpmcQueue<T> {
     buffer: Box<[Cell<T>]>,
     capacity: usize,
+    mask: usize,
     _pad1: [u64; 8],
     enqueue_pos: AtomicUsize,
     _pad2: [u64; 8],
@@ -962,21 +957,37 @@ impl<T> BoundedMpmcQueue<T> {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        let mut buffer = Vec::with_capacity(capacity);
-        for i in 0..capacity {
-            buffer.push(Cell {
-                sequence: AtomicUsize::new(i),
-                data: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
-            });
-        }
+        let mask = if capacity.is_power_of_two() {
+            capacity - 1
+        } else {
+            0
+        };
+        let buffer = Vec::from_fn(capacity, |i| Cell {
+            sequence: AtomicUsize::new(i),
+            data: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+        });
         Self {
             buffer: buffer.into_boxed_slice(),
             capacity,
+            mask,
             _pad1: [0; 8],
             enqueue_pos: AtomicUsize::new(0),
             _pad2: [0; 8],
             dequeue_pos: AtomicUsize::new(0),
             _pad3: [0; 8],
+        }
+    }
+
+    /// Map a monotonic position to a slot index, using a bitwise `&` when
+    /// `capacity` is a power of two and falling back to `%` otherwise.
+    #[inline(always)]
+    const fn slot_index(&self, pos: usize) -> usize {
+        if self.mask != 0 {
+            pos & self.mask
+        } else if self.capacity == 1 {
+            0
+        } else {
+            pos % self.capacity
         }
     }
 
@@ -995,7 +1006,7 @@ impl<T> BoundedMpmcQueue<T> {
     pub fn try_push(&self, value: T) -> Result<(), T> {
         let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
         loop {
-            let cell = &self.buffer[pos % self.capacity];
+            let cell = &self.buffer[self.slot_index(pos)];
             let seq = cell.sequence.load(Ordering::Acquire);
             #[allow(clippy::cast_possible_wrap)]
             let diff = seq as isize - pos as isize;
@@ -1034,7 +1045,7 @@ impl<T> BoundedMpmcQueue<T> {
     pub fn try_pop(&self) -> Option<T> {
         let mut pos = self.dequeue_pos.load(Ordering::Relaxed);
         loop {
-            let cell = &self.buffer[pos % self.capacity];
+            let cell = &self.buffer[self.slot_index(pos)];
             let seq = cell.sequence.load(Ordering::Acquire);
             #[allow(clippy::cast_possible_wrap)]
             let diff = seq as isize - pos.wrapping_add(1) as isize;

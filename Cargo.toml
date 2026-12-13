@@ -3,7 +3,7 @@ members = ["dtact-util", "dtact-macros", "fuzz"]
 
 [package]
 name = "dtact"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 
 authors = ["Xinyu Yang <xinyu.yang@apich.org>"]
@@ -16,10 +16,10 @@ categories = ["asynchronous", "concurrency"]
 keywords = ["async", "futures", "non-blocking", "runtime", "concurrency"]
 license = "MIT or Apache-2.0"
 description = "Dtact: A non-preemptive, stackful coroutine runtime featuring a lock-free context arena, P2P mesh scheduling, and architecture-specific assembly switchers. Designed for hardware-level control and non-blocking heterogeneous orchestration."
-rust-version = "1.98.1"
+rust-version = "1.100.0"
 
 [dependencies]
-dtact-macros = { path = "./dtact-macros", version = "0.1" }
+dtact-macros = { path = "./dtact-macros", version = "0.1.5" }
 libc = "0.2"
 # Optional: pulled in only by the `benchmark` feature, which builds the
 # pure-work-stealing baseline scheduler used for academic comparison against
@@ -40,9 +40,9 @@ windows-sys = { version = "0.101", features = [
 
 [dev-dependencies]
 loom = "0.7"
-proptest = "1.6"
+proptest = "1.12"
 criterion = { version = "0.8", features = ["async_tokio"] }
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 serial_test = "4.0"
 dtact-util = { path = "./dtact-util" }
 

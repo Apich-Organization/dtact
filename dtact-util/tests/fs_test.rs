@@ -12,15 +12,9 @@ use std::future::Future;
 /// tokio just to drive a couple of futures.
 fn block_on<F: Future>(fut: F) -> F::Output {
     use std::pin::pin;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake};
+    use std::task::{Context, Poll, Waker};
 
-    struct NoopWaker;
-    impl Wake for NoopWaker {
-        fn wake(self: Arc<Self>) {}
-    }
-    let waker = Arc::new(NoopWaker).into();
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = pin!(fut);
     loop {
         match fut.as_mut().poll(&mut cx) {
@@ -330,6 +324,7 @@ fn test_fs_free_functions() {
                 .readonly()
         );
         let mut perm = dtact_util::fs::metadata(&path).await.unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         perm.set_readonly(false);
         dtact_util::fs::set_permissions(&path, perm).await.unwrap();
         assert!(

@@ -3,6 +3,7 @@
 use super::wait_queue::WaitQueue;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
@@ -106,6 +107,48 @@ impl<T: ?Sized> Mutex<T> {
         Poll::Pending
     }
 
+    /// Acquire the lock in an owned `Arc`, waiting if it is currently held.
+    #[inline(always)]
+    pub async fn lock_owned(self: Arc<Self>) -> OwnedMutexGuard<T> {
+        std::future::poll_fn(|cx| self.poll_lock_owned(cx)).await
+    }
+
+    /// Acquire the lock in an owned `Arc` if immediately available.
+    #[must_use]
+    #[inline(always)]
+    pub fn try_lock_owned(self: Arc<Self>) -> Option<OwnedMutexGuard<T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then(|| OwnedMutexGuard { mutex: self })
+    }
+
+    #[inline]
+    fn poll_lock_owned(self: &Arc<Self>, cx: &Context<'_>) -> Poll<OwnedMutexGuard<T>> {
+        if !self.wait.has_waiters()
+            && self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Poll::Ready(OwnedMutexGuard {
+                mutex: self.clone(),
+            });
+        }
+        let token = self.wait.register(cx.waker());
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.wait.cancel(token);
+            return Poll::Ready(OwnedMutexGuard {
+                mutex: self.clone(),
+            });
+        }
+        Poll::Pending
+    }
+
     /// Get mutable access to the guarded value without locking — sound
     /// because `&mut self` statically proves no other reference (locked
     /// or not) can exist.
@@ -127,7 +170,6 @@ impl<T: Default> Default for Mutex<T> {
 
 /// RAII guard for a locked [`Mutex`]. Releases the lock (and wakes one
 /// waiter, if any) on drop.
-#[repr(align(64))]
 pub struct MutexGuard<'a, T: ?Sized> {
     mutex: &'a Mutex<T>,
 }
@@ -157,6 +199,39 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 }
 
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.mutex.locked.store(false, Ordering::Release);
+        self.mutex.wait.wake_one();
+    }
+}
+
+/// Owned RAII guard for a locked [`Mutex`], holding an `Arc<Mutex<T>>`.
+pub struct OwnedMutexGuard<T: ?Sized> {
+    mutex: Arc<Mutex<T>>,
+}
+
+unsafe impl<T: ?Sized + Send> Send for OwnedMutexGuard<T> {}
+unsafe impl<T: ?Sized + Sync> Sync for OwnedMutexGuard<T> {}
+
+impl<T: ?Sized> Deref for OwnedMutexGuard<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: holding an `OwnedMutexGuard` is exclusive proof of the lock.
+        unsafe { &*self.mutex.data.get() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for OwnedMutexGuard<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: same as `Deref` above.
+        unsafe { &mut *self.mutex.data.get() }
+    }
+}
+
+impl<T: ?Sized> Drop for OwnedMutexGuard<T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.mutex.locked.store(false, Ordering::Release);

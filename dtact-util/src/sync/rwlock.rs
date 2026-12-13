@@ -3,6 +3,7 @@
 use super::wait_queue::WaitQueue;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::task::{Context, Poll};
 
@@ -61,9 +62,73 @@ impl<T: ?Sized + Send + Sync> RwLock<T> {
     pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
         std::future::poll_fn(|cx| self.poll_write(cx)).await
     }
+
+    /// Owned counterpart of [`Self::read`].
+    #[inline(always)]
+    pub async fn read_owned(self: Arc<Self>) -> OwnedRwLockReadGuard<T> {
+        std::future::poll_fn(|cx| self.poll_read_owned(cx)).await
+    }
+
+    /// Owned counterpart of [`Self::write`].
+    #[inline(always)]
+    pub async fn write_owned(self: Arc<Self>) -> OwnedRwLockWriteGuard<T> {
+        std::future::poll_fn(|cx| self.poll_write_owned(cx)).await
+    }
 }
 
 impl<T: ?Sized> RwLock<T> {
+    /// Owned counterpart of [`Self::try_read`].
+    #[must_use]
+    #[inline(always)]
+    pub fn try_read_owned(self: Arc<Self>) -> Option<OwnedRwLockReadGuard<T>> {
+        self.try_acquire_read()
+            .then(|| OwnedRwLockReadGuard { lock: self })
+    }
+
+    /// Owned counterpart of [`Self::try_write`].
+    #[must_use]
+    #[inline(always)]
+    pub fn try_write_owned(self: Arc<Self>) -> Option<OwnedRwLockWriteGuard<T>> {
+        self.state
+            .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then(|| OwnedRwLockWriteGuard { lock: self })
+    }
+
+    #[inline(always)]
+    fn poll_read_owned(self: &Arc<Self>, cx: &Context<'_>) -> Poll<OwnedRwLockReadGuard<T>> {
+        if self.try_acquire_read() {
+            return Poll::Ready(OwnedRwLockReadGuard { lock: self.clone() });
+        }
+        let token = self.wait.register(cx.waker());
+        if self.try_acquire_read() {
+            self.wait.cancel(token);
+            return Poll::Ready(OwnedRwLockReadGuard { lock: self.clone() });
+        }
+        Poll::Pending
+    }
+
+    #[inline(always)]
+    fn poll_write_owned(self: &Arc<Self>, cx: &Context<'_>) -> Poll<OwnedRwLockWriteGuard<T>> {
+        if !self.wait.has_waiters()
+            && self
+                .state
+                .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            return Poll::Ready(OwnedRwLockWriteGuard { lock: self.clone() });
+        }
+        let token = self.wait.register(cx.waker());
+        if self
+            .state
+            .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.wait.cancel(token);
+            return Poll::Ready(OwnedRwLockWriteGuard { lock: self.clone() });
+        }
+        Poll::Pending
+    }
     /// Acquire a read lock if immediately available, without waiting.
     #[must_use]
     #[inline(always)]
@@ -160,7 +225,6 @@ impl<T: Default> Default for RwLock<T> {
 }
 
 /// RAII guard for a shared read lock on a [`RwLock`].
-#[repr(align(64))]
 pub struct RwLockReadGuard<'a, T: ?Sized> {
     lock: &'a RwLock<T>,
 }
@@ -191,7 +255,6 @@ impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
 }
 
 /// RAII guard for the exclusive write lock on a [`RwLock`].
-#[repr(align(64))]
 pub struct RwLockWriteGuard<'a, T: ?Sized> {
     lock: &'a RwLock<T>,
 }
@@ -217,6 +280,66 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
 }
 
 impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.state.store(0, Ordering::Release);
+        self.lock.wait.wake_all();
+    }
+}
+
+/// Owned RAII guard for a shared read lock on a [`RwLock`].
+pub struct OwnedRwLockReadGuard<T: ?Sized> {
+    lock: Arc<RwLock<T>>,
+}
+
+unsafe impl<T: ?Sized + Send + Sync> Send for OwnedRwLockReadGuard<T> {}
+unsafe impl<T: ?Sized + Sync> Sync for OwnedRwLockReadGuard<T> {}
+
+impl<T: ?Sized> Deref for OwnedRwLockReadGuard<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: holding a read guard is proof no writer holds the lock.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> Drop for OwnedRwLockReadGuard<T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let prev = self.lock.state.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            self.lock.wait.wake_all();
+        }
+    }
+}
+
+/// Owned RAII guard for the exclusive write lock on a [`RwLock`].
+pub struct OwnedRwLockWriteGuard<T: ?Sized> {
+    lock: Arc<RwLock<T>>,
+}
+
+unsafe impl<T: ?Sized + Send + Sync> Send for OwnedRwLockWriteGuard<T> {}
+unsafe impl<T: ?Sized + Send + Sync> Sync for OwnedRwLockWriteGuard<T> {}
+
+impl<T: ?Sized> Deref for OwnedRwLockWriteGuard<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: holding a write guard is exclusive proof of the lock.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for OwnedRwLockWriteGuard<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: same as `Deref` above.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> Drop for OwnedRwLockWriteGuard<T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.lock.state.store(0, Ordering::Release);

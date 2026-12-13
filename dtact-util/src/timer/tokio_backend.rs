@@ -40,6 +40,25 @@ impl DtactSleep {
             inner: tokio::time::sleep_until(deadline.into()),
         }
     }
+
+    /// Returns the instant at which this sleep future is scheduled to complete.
+    #[must_use]
+    pub fn deadline(&self) -> Instant {
+        self.inner.deadline().into_std()
+    }
+
+    /// Returns `true` if this sleep's deadline has already elapsed.
+    #[must_use]
+    pub fn is_elapsed(&self) -> bool {
+        self.inner.is_elapsed()
+    }
+
+    /// Reset this sleep future to a new `deadline`.
+    pub fn reset(self: Pin<&mut Self>, deadline: Instant) {
+        // SAFETY: same structural-pinning contract as `DtactSleep::poll`.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        inner.reset(deadline.into());
+    }
 }
 
 impl Future for DtactSleep {
@@ -60,6 +79,12 @@ pub fn sleep(duration: Duration) -> DtactSleep {
     DtactSleep::new(duration)
 }
 
+/// Convenience free function mirroring `tokio::time::sleep_until`.
+#[must_use]
+pub fn sleep_until(deadline: Instant) -> DtactSleep {
+    DtactSleep::until(deadline)
+}
+
 /// A repeating timer. `tick()` mirrors `tokio::time::Interval::tick`.
 pub struct DtactInterval {
     inner: tokio::time::Interval,
@@ -75,6 +100,35 @@ impl DtactInterval {
         Self {
             inner: tokio::time::interval(period),
         }
+    }
+
+    /// Build an interval firing every `period`, starting at `start`.
+    #[must_use]
+    pub fn at(start: Instant, period: Duration) -> Self {
+        Self {
+            inner: tokio::time::interval_at(start.into(), period),
+        }
+    }
+
+    /// Returns the period of this interval.
+    #[must_use]
+    pub fn period(&self) -> Duration {
+        self.inner.period()
+    }
+
+    /// Reset the interval to fire one `period` from now.
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    /// Reset the interval to fire immediately on the next [`Self::tick`].
+    pub fn reset_immediately(&mut self) {
+        self.inner.reset_immediately();
+    }
+
+    /// Reset the interval to fire after `after` has elapsed.
+    pub fn reset_after(&mut self, after: Duration) {
+        self.inner.reset_after(after);
     }
 
     /// Wait for the next tick, returning the `Instant` it fired at.
@@ -109,6 +163,12 @@ pub use tokio::time::MissedTickBehavior;
 #[must_use]
 pub fn interval(period: Duration) -> DtactInterval {
     DtactInterval::new(period)
+}
+
+/// Convenience free function mirroring `tokio::time::interval_at`.
+#[must_use]
+pub fn interval_at(start: Instant, period: Duration) -> DtactInterval {
+    DtactInterval::at(start, period)
 }
 
 /// Error returned by [`DtactTimeout`] when the wrapped future does not
@@ -151,6 +211,13 @@ impl<F: Future> DtactTimeout<F> {
             inner: tokio::time::timeout(duration, inner),
         }
     }
+
+    /// Wrap `inner` with an explicit `deadline`.
+    pub fn until(deadline: Instant, inner: F) -> Self {
+        Self {
+            inner: tokio::time::timeout_at(deadline.into(), inner),
+        }
+    }
 }
 
 impl<F: Future> Future for DtactTimeout<F> {
@@ -166,4 +233,9 @@ impl<F: Future> Future for DtactTimeout<F> {
 /// Convenience free function mirroring `tokio::time::timeout`.
 pub fn timeout<F: Future>(duration: Duration, fut: F) -> DtactTimeout<F> {
     DtactTimeout::new(duration, fut)
+}
+
+/// Convenience free function mirroring `tokio::time::timeout_at`.
+pub fn timeout_at<F: Future>(deadline: Instant, fut: F) -> DtactTimeout<F> {
+    DtactTimeout::until(deadline, fut)
 }

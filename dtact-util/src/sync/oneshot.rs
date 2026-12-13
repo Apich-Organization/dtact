@@ -16,6 +16,7 @@ struct Inner<T> {
     sender_dropped: AtomicBool,
     receiver_dropped: AtomicBool,
     wait: WaitQueue,
+    closed_wait: WaitQueue,
 }
 
 // SAFETY: `sent`'s Release/Acquire pair is what makes writing `value` (by
@@ -35,6 +36,7 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
         sender_dropped: AtomicBool::new(false),
         receiver_dropped: AtomicBool::new(false),
         wait: WaitQueue::new(),
+        closed_wait: WaitQueue::new(),
     });
     (
         Sender {
@@ -47,7 +49,6 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 /// The sending half of a [`channel`]. Consumed by [`Sender::send`] — a
 /// oneshot sender can only ever send once, so there's no `&self` send
 /// method to accidentally call twice.
-#[repr(align(64))]
 pub struct Sender<T> {
     inner: Arc<Inner<T>>,
 }
@@ -86,6 +87,24 @@ impl<T> Sender<T> {
     pub fn is_closed(&self) -> bool {
         self.inner.receiver_dropped.load(Ordering::Acquire)
     }
+
+    /// Completes when the [`Receiver`] has been dropped or closed.
+    #[allow(clippy::future_not_send)]
+    #[inline]
+    pub async fn closed(&self) {
+        std::future::poll_fn(|cx| {
+            if self.is_closed() {
+                return Poll::Ready(());
+            }
+            let token = self.inner.closed_wait.register(cx.waker());
+            if self.is_closed() {
+                self.inner.closed_wait.cancel(token);
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
 }
 
 impl<T> Drop for Sender<T> {
@@ -101,7 +120,6 @@ impl<T> Drop for Sender<T> {
 /// The receiving half of a [`channel`]. Implements [`Future`] directly —
 /// `receiver.await` resolves once, either with the sent value or
 /// [`RecvError`] if the sender was dropped without sending.
-#[repr(align(64))]
 pub struct Receiver<T> {
     inner: Arc<Inner<T>>,
 }
@@ -110,13 +128,13 @@ impl<T> Drop for Receiver<T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.inner.receiver_dropped.store(true, Ordering::Release);
+        self.inner.closed_wait.wake_all();
     }
 }
 
 /// Error returned by a [`Receiver`] when the [`Sender`] was dropped
 /// without sending a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(align(64))]
 pub struct RecvError;
 
 impl std::fmt::Display for RecvError {
@@ -126,6 +144,26 @@ impl std::fmt::Display for RecvError {
 }
 
 impl std::error::Error for RecvError {}
+
+/// Error returned by [`Receiver::try_recv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryRecvError {
+    /// No value has been sent yet and the [`Sender`] is still alive.
+    Empty,
+    /// The [`Sender`] was dropped without sending a value.
+    Closed,
+}
+
+impl std::fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("channel empty"),
+            Self::Closed => f.write_str("sender dropped without sending a value"),
+        }
+    }
+}
+
+impl std::error::Error for TryRecvError {}
 
 impl<T> Future for Receiver<T> {
     type Output = Result<T, RecvError>;
@@ -145,6 +183,28 @@ impl<T> Future for Receiver<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Attempt to receive the value without waiting.
+    ///
+    /// # Errors
+    /// Returns [`TryRecvError::Empty`] if the sender hasn't sent yet, or
+    /// [`TryRecvError::Closed`] if the sender was dropped without sending.
+    #[inline(always)]
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        match self.try_take() {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(RecvError)) => Err(TryRecvError::Closed),
+            None => Err(TryRecvError::Empty),
+        }
+    }
+
+    /// Prevent the [`Sender`] from sending any further value, notifying any
+    /// [`Sender::closed`] waiters.
+    #[inline(always)]
+    pub fn close(&mut self) {
+        self.inner.receiver_dropped.store(true, Ordering::Release);
+        self.inner.closed_wait.wake_all();
+    }
+
     #[inline(always)]
     fn try_take(&self) -> Option<Result<T, RecvError>> {
         if self.inner.sent.load(Ordering::Acquire) {

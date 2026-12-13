@@ -16,17 +16,10 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
-use std::task::{Context, Wake};
-
-struct NoopWaker;
-impl Wake for NoopWaker {
-    fn wake(self: Arc<Self>) {}
-}
+use std::task::{Context, Waker};
 
 fn poll_once<F: Future>(fut: F) {
-    let waker = Arc::new(NoopWaker).into();
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut fut = pin!(fut);
     let _ = fut.as_mut().poll(&mut cx);
 }

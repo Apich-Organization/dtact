@@ -3,6 +3,7 @@
 use super::wait_queue::WaitQueue;
 use std::cell::UnsafeCell;
 use std::future::Future;
+use std::mem::DropGuard;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 
@@ -89,10 +90,37 @@ impl<T> OnceCell<T> {
         Ok(())
     }
 
+    /// Return `true` if the cell has been initialized.
+    #[must_use]
+    #[inline(always)]
+    pub fn initialized(&self) -> bool {
+        self.state.load(Ordering::Acquire) == INIT
+    }
+
+    /// Return a mutable reference to the inner value if initialized.
+    #[must_use]
+    #[inline(always)]
+    pub const fn get_mut(&mut self) -> Option<&mut T> {
+        self.data.get_mut().as_mut()
+    }
+
+    /// Take the value out of this cell, resetting it to uninitialized.
+    #[must_use]
+    #[inline(always)]
+    pub fn take(&mut self) -> Option<T> {
+        let val = self.data.get_mut().take();
+        *self.state.get_mut() = UNINIT;
+        val
+    }
+
     /// Return the cell's value, initializing it with (the result of
     /// awaiting) `init` first if necessary. Concurrent callers racing to
     /// initialize the same cell all observe the *same* initialization —
     /// only the winner's `init` future actually runs.
+    ///
+    /// Panic- and cancellation-safe: if `init` panics or the future is
+    /// dropped before completing, the cell is reset to uninitialized and
+    /// waiting callers are woken so another caller can retry.
     pub async fn get_or_init<F, Fut>(&self, init: F) -> &T
     where
         F: FnOnce() -> Fut,
@@ -108,7 +136,12 @@ impl<T> OnceCell<T> {
                 .compare_exchange(UNINIT, INITIALIZING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                let guard = DropGuard::new(self, |cell| {
+                    cell.state.store(UNINIT, Ordering::Release);
+                    cell.wait.wake_all();
+                });
                 let value = init().await;
+                DropGuard::dismiss(guard);
                 // SAFETY: we hold the sole `INITIALIZING` token, so
                 // writing `data` then publishing `INIT` (and reading the
                 // just-written reference back out) is exclusive — no
@@ -126,6 +159,48 @@ impl<T> OnceCell<T> {
             // Someone else is initializing (or just finished, in which
             // case `self.get()` at the top of the next iteration returns
             // immediately) — wait for them.
+            std::future::poll_fn(|cx| self.poll_wait_for_init(cx)).await;
+        }
+    }
+
+    /// Fallible counterpart to [`Self::get_or_init`].
+    ///
+    /// If `init` returns `Err(e)` (or panics/is dropped), the cell remains
+    /// uninitialized and any waiting callers are woken so another attempt can
+    /// proceed.
+    ///
+    /// # Errors
+    /// Returns the error produced by `init` if initialization fails.
+    pub async fn get_or_try_init<E, F, Fut>(&self, init: F) -> Result<&T, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        T: Send + Sync,
+    {
+        loop {
+            if let Some(v) = self.get() {
+                return Ok(v);
+            }
+            if self
+                .state
+                .compare_exchange(UNINIT, INITIALIZING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let guard = DropGuard::new(self, |cell| {
+                    cell.state.store(UNINIT, Ordering::Release);
+                    cell.wait.wake_all();
+                });
+                let value = init().await?;
+                DropGuard::dismiss(guard);
+                let value_ref = unsafe {
+                    let slot = &mut *self.data.get();
+                    *slot = Some(value);
+                    slot.as_ref().unwrap_unchecked()
+                };
+                self.state.store(INIT, Ordering::Release);
+                self.wait.wake_all();
+                return Ok(value_ref);
+            }
             std::future::poll_fn(|cx| self.poll_wait_for_init(cx)).await;
         }
     }

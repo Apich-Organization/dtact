@@ -518,6 +518,110 @@ impl Mailbox {
     }
 }
 
+/// Lock-free bounded MPSC ring buffer for external host-thread task injection.
+///
+/// Replaces the previous `Mailbox` + `SpinLock` pair: multiple host threads
+/// can push concurrently via CAS on `tail` without spinning on a lock, while
+/// the single owning worker drains via `pop` without CAS on `head`.
+#[repr(C, align(64))]
+pub struct ExternalMailbox {
+    /// Producer claim counter (multi-producer CAS).
+    pub tail: AtomicUsize,
+    _pad0: [u8; 56],
+    /// Consumer position (single-consumer: only the owning worker updates).
+    pub head: AtomicUsize,
+    _pad1: [u8; 56],
+    /// Sequence-stamped ring slots.
+    pub slots: HugeBuffer<[WarehouseSlot; MAILBOX_CAPACITY]>,
+}
+
+unsafe impl Sync for ExternalMailbox {}
+unsafe impl Send for ExternalMailbox {}
+
+impl ExternalMailbox {
+    /// Creates an empty lock-free external mailbox with all slots initialized.
+    #[must_use]
+    #[inline(never)]
+    pub fn new() -> Option<Self> {
+        let mb = Self {
+            tail: AtomicUsize::new(0),
+            _pad0: [0; 56],
+            head: AtomicUsize::new(0),
+            _pad1: [0; 56],
+            slots: HugeBuffer::new()?,
+        };
+        unsafe {
+            let base = mb.slots.ptr.cast::<WarehouseSlot>();
+            for i in 0..MAILBOX_CAPACITY {
+                (*base.add(i)).seq.store(i, Ordering::Release);
+            }
+        }
+        Some(mb)
+    }
+
+    /// Lock-free multi-producer push. Returns `Err(chunk)` if the ring is full.
+    #[inline(always)]
+    #[allow(clippy::result_large_err)]
+    pub fn push(&self, chunk: TaskChunk) -> Result<(), TaskChunk> {
+        let base = self.slots.ptr.cast::<WarehouseSlot>();
+        let mut pos = self.tail.load(Ordering::Relaxed);
+        loop {
+            let slot = unsafe { &*base.add(pos & MAILBOX_MASK) };
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = (seq.cast_signed()).wrapping_sub(pos.cast_signed());
+            match diff.cmp(&0) {
+                std::cmp::Ordering::Equal => {
+                    #[cfg(not(loom))]
+                    let cas = self.tail.compare_exchange_weak(
+                        pos,
+                        pos.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    #[cfg(loom)]
+                    let cas = self.tail.compare_exchange(
+                        pos,
+                        pos.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    if cas.is_ok() {
+                        unsafe { (*slot.chunk.get()).write(chunk) };
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    core::hint::spin_loop();
+                    pos = self.tail.load(Ordering::Relaxed);
+                }
+                std::cmp::Ordering::Less => return Err(chunk),
+                std::cmp::Ordering::Greater => {
+                    core::hint::spin_loop();
+                    pos = self.tail.load(Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Single-consumer pop. Only called by the owning worker thread.
+    #[inline(always)]
+    pub fn pop(&self) -> Option<TaskChunk> {
+        let base = self.slots.ptr.cast::<WarehouseSlot>();
+        let pos = self.head.load(Ordering::Relaxed);
+        let slot = unsafe { &*base.add(pos & MAILBOX_MASK) };
+        let seq = slot.seq.load(Ordering::Acquire);
+        let diff = (seq.cast_signed()).wrapping_sub(pos.wrapping_add(1).cast_signed());
+        if diff == 0 {
+            let chunk = unsafe { (*slot.chunk.get()).assume_init_read() };
+            slot.seq
+                .store(pos.wrapping_add(MAILBOX_CAPACITY), Ordering::Release);
+            self.head.store(pos.wrapping_add(1), Ordering::Relaxed);
+            Some(chunk)
+        } else {
+            None
+        }
+    }
+}
+
 /// A single slot in the warehouse ring.
 ///
 /// Vyukov-style bounded MPMC: each slot holds a sequence number that producers
@@ -1333,14 +1437,22 @@ impl Worker {
 
             let target_ptr = pool.get_context_ptr(task);
 
-            // Hardware Prefetch: Bring FiberContext to L1 using T0 hint immediately
+            // Hardware Prefetch: Bring FiberContext (header + state line 20) to L1
+            // and prefetch the next queued task's context if available.
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                core::arch::x86_64::_mm_prefetch::<0>(target_ptr as *const i8);
+                core::arch::x86_64::_mm_prefetch::<0>(target_ptr.cast::<i8>());
+                core::arch::x86_64::_mm_prefetch::<0>(target_ptr.cast::<i8>().add(1280));
+                if head != tail {
+                    let next_task = *self.local_queue.ptr.cast::<TaskIndex>().add(head);
+                    let next_ptr = pool.get_context_ptr(next_task);
+                    core::arch::x86_64::_mm_prefetch::<0>(next_ptr.cast::<i8>());
+                }
             }
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) target_ptr, options(nostack, preserves_flags));
+                core::arch::asm!("prfm pldl1keep, [{0}, #1280]", in(reg) target_ptr, options(nostack, preserves_flags));
             }
             #[cfg(target_arch = "loongarch64")]
             unsafe {
@@ -1359,8 +1471,6 @@ impl Worker {
                     &raw const (*target_ptr).regs,
                 );
             }
-
-            crate::future_bridge::CURRENT_FIBER.with(|c| c.set(core::ptr::null_mut()));
 
             // Re-sync the cached head with `local_head` before continuing.
             //
@@ -1420,10 +1530,12 @@ impl Worker {
                     "DTA-V3 invariant: Notified re-enqueue must succeed (we just freed a slot by popping)"
                 );
                 // Return to allow mailbox polling and prevent live-locks on high contention.
+                crate::future_bridge::CURRENT_FIBER.with(|c| c.set(core::ptr::null_mut()));
                 return true;
             }
         }
 
+        crate::future_bridge::CURRENT_FIBER.with(|c| c.set(core::ptr::null_mut()));
         true
     }
 }
@@ -1441,10 +1553,10 @@ pub struct DtaScheduler {
     /// N x N Mailbox matrix for P2P communication. SPSC per cell — `mailboxes[i][j]`
     /// has worker `i` as its unique producer and worker `j` as its unique consumer.
     pub mailboxes: Vec<Vec<Mailbox>>,
-    /// Mailboxes for tasks spawned from external host threads (MPSC via spinlock).
-    pub external_mailboxes: Vec<Mailbox>,
-    /// Locks for external mailboxes (to allow multiple host threads to spawn).
-    pub external_locks: Vec<crate::utils::SpinLock>,
+    /// Lock-free MPSC mailboxes for tasks spawned from external host threads.
+    pub external_mailboxes: Vec<ExternalMailbox>,
+    /// Bitmask `workers.len() - 1` when `workers.len()` is a power of two, else `0`.
+    worker_mask: usize,
     /// Active topology mode.
     pub topology: TopologyMode,
     /// Maximum hop count before a chunk is diverted to the warehouse.
@@ -1463,13 +1575,8 @@ impl DtaScheduler {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn new(num_workers: usize, topology: TopologyMode) -> Self {
-        let mut workers = Vec::with_capacity(num_workers);
-        let mut mailboxes = Vec::with_capacity(num_workers);
-        let mut external_mailboxes = Vec::with_capacity(num_workers);
-        let mut external_locks = Vec::with_capacity(num_workers);
-
-        for i in 0..num_workers {
-            workers.push(UnsafeCell::new(
+        let workers = Vec::from_fn(num_workers, |i| {
+            UnsafeCell::new(
                 Worker::new(
                     CpuLevel {
                         core_id: i as u16,
@@ -1479,22 +1586,23 @@ impl DtaScheduler {
                     num_workers,
                 )
                 .expect("Failed to initialize scheduler structures (Worker)"),
-            ));
+            )
+        });
+        let mailboxes = Vec::from_fn(num_workers, |_| {
+            Vec::from_fn(num_workers, |_| {
+                Mailbox::new().expect("Failed to initialize scheduler structures (Mailbox row)")
+            })
+        });
+        let external_mailboxes = Vec::from_fn(num_workers, |_| {
+            ExternalMailbox::new()
+                .expect("Failed to initialize scheduler structures (External Mailbox)")
+        });
 
-            let mut row = Vec::with_capacity(num_workers);
-            for _ in 0..num_workers {
-                row.push(
-                    Mailbox::new()
-                        .expect("Failed to initialize scheduler structures (Mailbox row)"),
-                );
-            }
-            mailboxes.push(row);
-            external_mailboxes.push(
-                Mailbox::new()
-                    .expect("Failed to initialize scheduler structures (External Mailbox)"),
-            );
-            external_locks.push(crate::utils::SpinLock::new());
-        }
+        let worker_mask = if num_workers.is_power_of_two() {
+            num_workers - 1
+        } else {
+            0
+        };
 
         // max_hops = num_workers / 2 (clamped to u8). With 8 workers → 4 hops.
         // Single-worker (degenerate) → 0; first push failure goes straight to warehouse.
@@ -1504,11 +1612,22 @@ impl DtaScheduler {
             workers,
             mailboxes,
             external_mailboxes,
-            external_locks,
+            worker_mask,
             topology,
             max_hops,
             warehouse: Warehouse::new()
                 .expect("Failed to initialize scheduler structures (Warehouse)"),
+        }
+    }
+
+    #[inline(always)]
+    const fn fast_mod_workers(&self, x: usize) -> usize {
+        if self.worker_mask != 0 {
+            x & self.worker_mask
+        } else if self.workers.len() == 1 {
+            0
+        } else {
+            x % self.workers.len()
         }
     }
 
@@ -1564,7 +1683,7 @@ impl DtaScheduler {
         priority: crate::api::Priority,
     ) -> bool {
         let n = self.workers.len();
-        let target = target_core % n;
+        let target = self.fast_mod_workers(target_core);
         let current = crate::future_bridge::CURRENT_WORKER_ID.with(std::cell::Cell::get);
 
         if current == target {
@@ -1591,10 +1710,7 @@ impl DtaScheduler {
             }
             self.mailboxes[current][target].push(chunk).is_ok()
         } else {
-            self.external_locks[target].lock();
-            let r = self.external_mailboxes[target].push(chunk).is_ok();
-            self.external_locks[target].unlock();
-            r
+            self.external_mailboxes[target].push(chunk).is_ok()
         };
 
         if ok {
@@ -1643,8 +1759,7 @@ impl DtaScheduler {
             return self.divert_to_warehouse(task, priority);
         }
 
-        let n = self.workers.len();
-        let source = source_core % n;
+        let source = self.fast_mod_workers(source_core);
         let worker_ref = unsafe { &*self.workers[source].get() };
         let threshold = worker_ref
             .deflection_threshold
@@ -1677,21 +1792,21 @@ impl DtaScheduler {
         let target = if matches!(mode, TopologyMode::Global)
             && matches!(affinity, crate::api::topology::Affinity::Any)
         {
-            let deflect_target = (source + h1 + h2) % n;
+            let deflect_target = self.fast_mod_workers(source + h1 + h2);
             core::hint::select_unpredictable(deflect, deflect_target, source)
         } else if matches!(affinity, crate::api::topology::Affinity::SameNUMA) {
             let numa_base = source & !63;
             let local_idx = source & 63;
             let deflect_target = (local_idx + h1 + h2) % 64;
             let target_idx = core::hint::select_unpredictable(deflect, deflect_target, local_idx);
-            (numa_base | target_idx) % n
+            self.fast_mod_workers(numa_base | target_idx)
         } else {
             // SameCCX or default (which pins deflection to local CCX under P2PMesh)
             let ccx_base = source & !7;
             let local_idx = source & 7;
             let deflect_target = (local_idx + h1 + h2) & 7;
             let target_idx = core::hint::select_unpredictable(deflect, deflect_target, local_idx);
-            (ccx_base | target_idx) % n
+            self.fast_mod_workers(ccx_base | target_idx)
         };
 
         let current = crate::future_bridge::CURRENT_WORKER_ID.with(std::cell::Cell::get);
@@ -1731,7 +1846,7 @@ impl DtaScheduler {
         let n = self.workers.len();
         let mut target = initial_target;
         if producer < n && n > 1 && target == producer {
-            target = (target + 1) % n;
+            target = self.fast_mod_workers(target + 1);
         }
         loop {
             let result = if producer < n {
@@ -1745,11 +1860,8 @@ impl DtaScheduler {
                 }
                 self.mailboxes[producer][target].push(*chunk)
             } else {
-                // Producer is a host thread — use locked external_mailbox.
-                self.external_locks[target].lock();
-                let r = self.external_mailboxes[target].push(*chunk);
-                self.external_locks[target].unlock();
-                r
+                // Producer is a host thread — use lock-free external_mailbox.
+                self.external_mailboxes[target].push(*chunk)
             };
 
             match result {
@@ -1773,9 +1885,10 @@ impl DtaScheduler {
                     // is 0, which would land us on the self-column. Bump past
                     // it. Host producers skip the check — external_mailboxes
                     // are indexed by target only and don't have a self-sink.
-                    target = (producer.wrapping_add(1 + chunk.hop_count as usize * 7)) % n;
+                    target = self
+                        .fast_mod_workers(producer.wrapping_add(1 + chunk.hop_count as usize * 7));
                     if producer < n && n > 1 && target == producer {
-                        target = (target + 1) % n;
+                        target = self.fast_mod_workers(target + 1);
                     }
                 }
             }

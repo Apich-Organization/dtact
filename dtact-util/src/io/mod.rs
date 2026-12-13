@@ -108,4 +108,7 @@ pub async fn lookup_host(
 #[cfg(any(feature = "native", feature = "tokio"))]
 mod combinators;
 #[cfg(any(feature = "native", feature = "tokio"))]
-pub use combinators::{AsyncRead, AsyncWrite, BufReader, BufWriter, copy};
+pub use combinators::{
+    AsyncRead, AsyncWrite, BufReader, BufWriter, Chain, Empty, Lines, Repeat, Sink, Take, chain,
+    copy, copy_bidirectional, empty, repeat, sink, take,
+};

@@ -6,7 +6,8 @@
 use super::wait_queue::WaitQueue;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 /// A notification primitive commonly used to hand-wake another async
@@ -17,6 +18,10 @@ pub struct Notify {
     /// A single-slot "permit": set by `notify_one()` when nothing was
     /// waiting, consumed by the very next `notified().await`.
     permit: AtomicBool,
+    /// Bumped on every `notify_waiters()` so any `Notified` future that
+    /// already started polling (or called `enable()`) observes the
+    /// broadcast wakeup and completes without consuming `permit`.
+    generation: AtomicU64,
     wait: WaitQueue,
 }
 
@@ -32,6 +37,7 @@ impl Notify {
     pub const fn new() -> Self {
         Self {
             permit: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             wait: WaitQueue::new(),
         }
     }
@@ -41,31 +47,6 @@ impl Notify {
     /// immediately without waiting at all.
     #[inline(always)]
     pub fn notify_one(&self) {
-        // Unconditionally store the permit, *then* wake one queued waiter
-        // — the same "set flag, then wake the (lock-free) queue" shape
-        // `Mutex`/`RwLock`/`Semaphore` all use, rather than the mutex-
-        // queue-only version this replaced, which conditionally stored
-        // the permit solely when a locked look at the queue found it
-        // empty. That conditional version needed the queue-emptiness
-        // check and the permit store to be atomic together (true under a
-        // shared mutex, false under `WaitQueue`'s lock-free stack: a
-        // `notified()` call's `register` could land in the gap between
-        // "found empty" and "store permit", registering a waker nothing
-        // would ever wake, and permanently stalling that task while a
-        // *different*, later `notified()` caller sees the (still-set)
-        // permit and gets a wakeup that was never meant for it).
-        //
-        // This version can't lose a wakeup: any waiter's `Notified::poll`
-        // rechecks the permit *after* registering (see below), so a store
-        // that lands at any point relative to that registration is either
-        // seen by the first check, the second check, or — if the register
-        // raced ahead of both checks — by this call's `wake_one()`
-        // finding that waiter already queued. If a waiter was already
-        // parked, it gets directly woken (by `wake_one`) *and* finds the
-        // permit set when it re-polls, consuming it immediately — so no
-        // permit is ever left stranded for an unrelated later waiter to
-        // pick up, matching `tokio::sync::Notify`'s "at most one buffered
-        // permit" semantics exactly, just via a different code path.
         self.permit.store(true, Ordering::Release);
         self.wait.wake_one();
     }
@@ -75,6 +56,7 @@ impl Notify {
     /// returns will wait for a future notification, not this one.
     #[inline(always)]
     pub fn notify_waiters(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
         self.wait.wake_all();
     }
 
@@ -82,40 +64,134 @@ impl Notify {
     /// stored permit is consumed immediately, or a future
     /// [`notify_one`](Self::notify_one)/[`notify_waiters`](Self::notify_waiters)
     /// wakes it.
+    #[must_use]
     pub const fn notified(&self) -> Notified<'_> {
-        Notified { notify: self }
+        Notified {
+            notify: self,
+            waiter_gen: None,
+        }
+    }
+
+    /// Owned counterpart of [`Self::notified`], taking an `Arc<Self>` so the
+    /// returned future is `'static`.
+    #[must_use]
+    pub const fn notified_owned(self: Arc<Self>) -> OwnedNotified {
+        OwnedNotified {
+            notify: self,
+            waiter_gen: None,
+        }
     }
 }
 
+#[inline(always)]
+fn poll_notify(notify: &Notify, waiter_gen: &mut Option<u64>, cx: &Context<'_>) -> Poll<()> {
+    if let Some(g) = *waiter_gen
+        && notify.generation.load(Ordering::Acquire) != g
+    {
+        return Poll::Ready(());
+    }
+    if notify
+        .permit
+        .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        return Poll::Ready(());
+    }
+    let g = *waiter_gen.get_or_insert_with(|| notify.generation.load(Ordering::Acquire));
+    let token = notify.wait.register(cx.waker());
+    if notify.generation.load(Ordering::Acquire) != g {
+        notify.wait.cancel(token);
+        return Poll::Ready(());
+    }
+    if notify
+        .permit
+        .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        notify.wait.cancel(token);
+        return Poll::Ready(());
+    }
+    Poll::Pending
+}
+
 /// Future returned by [`Notify::notified`].
-#[repr(align(64))]
 pub struct Notified<'a> {
     notify: &'a Notify,
+    waiter_gen: Option<u64>,
+}
+
+impl Notified<'_> {
+    /// Eagerly register this future for [`Notify::notify_waiters`] before
+    /// its first `.await` poll. Returns `true` if a notification is already
+    /// available (in which case it has been consumed).
+    #[must_use]
+    pub fn enable(mut self: Pin<&mut Self>) -> bool {
+        if let Some(g) = self.waiter_gen
+            && self.notify.generation.load(Ordering::Acquire) != g
+        {
+            return true;
+        }
+        if self
+            .notify
+            .permit
+            .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+        let generation = self.notify.generation.load(Ordering::Acquire);
+        self.waiter_gen.get_or_insert(generation);
+        false
+    }
 }
 
 impl Future for Notified<'_> {
     type Output = ();
 
     #[inline(always)]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let notify = self.notify;
+        poll_notify(notify, &mut self.waiter_gen, cx)
+    }
+}
+
+/// Owned future returned by [`Notify::notified_owned`].
+pub struct OwnedNotified {
+    notify: Arc<Notify>,
+    waiter_gen: Option<u64>,
+}
+
+impl OwnedNotified {
+    /// Eagerly register this future for [`Notify::notify_waiters`] before
+    /// its first `.await` poll. Returns `true` if a notification is already
+    /// available (in which case it has been consumed).
+    #[must_use]
+    pub fn enable(mut self: Pin<&mut Self>) -> bool {
+        if let Some(g) = self.waiter_gen
+            && self.notify.generation.load(Ordering::Acquire) != g
+        {
+            return true;
+        }
         if self
             .notify
             .permit
             .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            return Poll::Ready(());
+            return true;
         }
-        let token = self.notify.wait.register(cx.waker());
-        if self
-            .notify
-            .permit
-            .compare_exchange(true, false, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            self.notify.wait.cancel(token);
-            return Poll::Ready(());
-        }
-        Poll::Pending
+        let generation = self.notify.generation.load(Ordering::Acquire);
+        self.waiter_gen.get_or_insert(generation);
+        false
+    }
+}
+
+impl Future for OwnedNotified {
+    type Output = ();
+
+    #[inline(always)]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        poll_notify(&this.notify, &mut this.waiter_gen, cx)
     }
 }

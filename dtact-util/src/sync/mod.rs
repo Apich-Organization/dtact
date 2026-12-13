@@ -42,9 +42,10 @@
 //! guards, mapped guards, permit iterators, weak senders, etc. are
 //! deliberately not included).
 
-mod wait_queue;
+pub(crate) mod wait_queue;
 
 mod barrier;
+mod cancellation_token;
 mod mutex;
 mod notify;
 mod once_cell;
@@ -57,8 +58,15 @@ pub mod oneshot;
 pub mod watch;
 
 pub use barrier::{Barrier, BarrierWaitResult};
-pub use mutex::{Mutex, MutexGuard};
-pub use notify::Notify;
+pub use cancellation_token::{
+    CancellationToken, DropGuard as CancelDropGuard, WaitForCancellationFuture,
+};
+pub use mutex::{Mutex, MutexGuard, OwnedMutexGuard};
+pub use notify::{Notified, Notify, OwnedNotified};
 pub use once_cell::OnceCell;
-pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-pub use semaphore::{Semaphore, SemaphorePermit, TryAcquireError};
+pub use rwlock::{
+    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+pub use semaphore::{
+    AcquireError, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError,
+};

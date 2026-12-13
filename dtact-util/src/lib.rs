@@ -93,7 +93,6 @@ compile_error!(
      Windows (IOCP) only. On other platforms, use the default `tokio` feature instead."
 );
 
-#[cfg(feature = "native")]
 pub mod lockfree;
 
 pub mod io;
@@ -109,6 +108,8 @@ pub mod signal;
 pub mod process;
 
 pub mod sync;
+
+pub mod task;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

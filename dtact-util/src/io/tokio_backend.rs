@@ -1230,13 +1230,13 @@ impl DtactNamedPipeHandle {
                     TokioFutureWrapper {
                         inner: s.readable(),
                     }
-                    .await?
+                    .await?;
                 }
                 NamedPipeInner::Client(c) => {
                     TokioFutureWrapper {
                         inner: c.readable(),
                     }
-                    .await?
+                    .await?;
                 }
             }
         }
@@ -1265,13 +1265,13 @@ impl DtactNamedPipeHandle {
                     TokioFutureWrapper {
                         inner: s.writable(),
                     }
-                    .await?
+                    .await?;
                 }
                 NamedPipeInner::Client(c) => {
                     TokioFutureWrapper {
                         inner: c.writable(),
                     }
-                    .await?
+                    .await?;
                 }
             }
         }

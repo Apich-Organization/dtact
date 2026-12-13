@@ -1,6 +1,6 @@
 [package]
 name = "dtact-util"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 
 authors = ["Xinyu Yang <xinyu.yang@apich.org>"]
@@ -13,7 +13,7 @@ categories = ["asynchronous", "concurrency"]
 keywords = ["async", "futures", "non-blocking", "runtime", "concurrency"]
 license = "MIT or Apache-2.0"
 description = "Async utilities for Dtact: I/O, filesystem, process, signal, stream and timer primitives with lock-free native (io_uring/IOCP/kqueue) and tokio backends. Designed for hardware-level control and non-blocking heterogeneous orchestration."
-rust-version = "1.98.1"
+rust-version = "1.100.0"
 
 [lib]
 # `rlib` keeps `dtact-util` usable as a normal Rust dependency (root `dtact`
@@ -27,16 +27,18 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 # per platform — io_uring on Linux, IOCP on Windows, kqueue (via mio) on
 # macOS/BSD. Selects its actual OS backend purely via `cfg(target_os/windows)`,
 # not a sub-feature — there's nothing else to pick once `native` is on.
-default = ["native", "dtact"]
+default = ["native"]
 
 # Alternate backend: thin wrapper over `tokio::net`, for callers who'd rather
 # lean on tokio's own epoll/kqueue/IOCP reactor (e.g. to share a runtime with
 # other tokio-based code) than the native driver above.
 tokio = ["compat"]
 
+# Backwards-compatible no-op feature (tests/benches pull `dtact` via dev-dependencies).
+dtact = []
+
 native = [
     "dep:mio",
-    "dtact",
     "dep:dtact-macros",
     "dep:libc",
     "dep:io-uring",
@@ -47,7 +49,7 @@ compat = ["dep:tokio", "dep:futures-io", "dep:libc"]
 # C FFI layer: a blocking/synchronous `extern "C"` surface over all six
 # native primitives (io/fs/process/signal/stream/timer), raw-pointer-handle
 # style. Off by default.
-ffi = []
+ffi = ["native"]
 
 # Opt-in, Linux-only: before an idle `io` worker commits to a blocking
 # `submit_and_wait`, spin-poll its request queues for a short, adaptively
@@ -60,16 +62,9 @@ ffi = []
 spin = []
 
 [dependencies]
-mio = { version = "1.2", features = [
-    "os-poll",
-    "net",
-    "os-ext",
-], default-features = false, optional = true }
-dtact = { version = "0.3", path = "../", optional = true }
-dtact-macros = { version = "0.1", path = "../dtact-macros", optional = true }
-libc = { version = "0.2", optional = true }
+dtact-macros = { version = "0.1.5", path = "../dtact-macros", optional = true }
 futures-io = { version = "0.3", optional = true }
-tokio = { version = "1.52", features = [
+tokio = { version = "1.54", features = [
     "rt",
     "rt-multi-thread",
     "net",
@@ -79,6 +74,14 @@ tokio = { version = "1.52", features = [
     "signal",
     "process",
 ], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+mio = { version = "1.2", features = [
+    "os-poll",
+    "net",
+    "os-ext",
+], default-features = false, optional = true }
 
 [target.'cfg(all(target_os = "linux", not(target_arch = "loongarch64")))'.dependencies]
 io-uring = { version = "0.7", features = ["direct-syscall"], optional = true }
@@ -99,9 +102,12 @@ windows-sys = { version = "0.101", features = [
 ], optional = true }
 
 [dev-dependencies]
-libc = "0.2"
+dtact = { path = "../" }
 criterion = "0.8"
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 [build-dependencies]
 # Used by build.rs to emit `dtact_util.h`/`dtact_util.hpp` from the `ffi`

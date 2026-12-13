@@ -72,7 +72,6 @@ impl Barrier {
 /// call (per generation) whose arrival released everyone else. Purely
 /// informational — every participant proceeds regardless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(align(64))]
 pub struct BarrierWaitResult {
     is_leader: bool,
 }

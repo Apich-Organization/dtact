@@ -73,6 +73,20 @@ thread_local! {
     pub(crate) static CURRENT_FIBER: core::cell::Cell<*mut FiberContext> = const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// Tracks the index of the worker executing on this thread.
     pub(crate) static CURRENT_WORKER_ID: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+    /// Cached OS thread ID for the calling thread, avoiding repeated OS/TEB calls in `wait()`.
+    static CURRENT_OS_TID: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn cached_thread_id() -> u64 {
+    let tid = CURRENT_OS_TID.with(core::cell::Cell::get);
+    if tid != 0 {
+        return tid;
+    }
+    core::hint::cold_path();
+    let fresh = crate::utils::get_thread_id();
+    CURRENT_OS_TID.with(|c| c.set(fresh));
+    fresh
 }
 
 /// Test-only hook: sets `CURRENT_WORKER_ID` for the calling thread.
@@ -117,7 +131,7 @@ pub fn wait<F: Future>(mut fut: F) -> F::Output {
     let ctx = unsafe { &mut *ctx_ptr };
 
     // Thread Migration Guard
-    let tid = crate::utils::get_thread_id();
+    let tid = cached_thread_id();
     if ctx.last_os_thread_id == 0 {
         ctx.last_os_thread_id = tid;
     } else if ctx.last_os_thread_id != tid {
